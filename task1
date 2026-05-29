@@ -1,0 +1,142 @@
+from __future__ import annotations
+
+import argparse
+import re
+from pathlib import Path
+
+import pandas as pd
+import xarray as xr
+
+
+DEFAULT_INPUT_FILE = Path(
+    "/Users/andrewz/Desktop/0209268/21.21/data/0-data/events-US-1980-2024-Q4.csv"
+)
+
+NOAA_COLUMN_MAP = {
+    "Name": "name",
+    "Disaster": "classification",
+    "Begin Date": "begin_date",
+    "End Date": "end_date",
+    "CPI-Adjusted Cost": "cpi_adjusted_cost",
+    "Unadjusted Cost": "unadjusted_cost",
+    "Deaths": "deaths",
+}
+
+OUTPUT_COLUMNS = [
+    "name",
+    "classification",
+    "begin_date",
+    "end_date",
+    "cpi_adjusted_cost",
+    "unadjusted_cost",
+    "deaths",
+]
+
+
+def clean_money(value: object) -> float:
+    if pd.isna(value):
+        return float("nan")
+    cleaned = re.sub(r"[$,]", "", str(value)).strip()
+    return pd.to_numeric(cleaned, errors="coerce")
+
+
+def parse_noaa_date(value: object) -> pd.Timestamp:
+    if pd.isna(value):
+        return pd.NaT
+    return pd.to_datetime(str(value).strip(), format="%Y%m%d", errors="coerce")
+
+
+def read_disaster_table(path: str | Path) -> pd.DataFrame:
+    """Read the NOAA billion-dollar disaster CSV into a cleaned DataFrame."""
+    path = Path(path)
+    raw = pd.read_csv(path, header=2)
+    df = raw.rename(columns=NOAA_COLUMN_MAP)
+
+    missing = set(OUTPUT_COLUMNS).difference(df.columns)
+    if missing:
+        missing_list = ", ".join(sorted(missing))
+        raise ValueError(f"Missing required column(s): {missing_list}")
+
+    df = df[OUTPUT_COLUMNS].copy()
+    df["name"] = df["name"].astype("string").str.strip()
+    df["classification"] = df["classification"].astype("string").str.strip()
+    df["begin_date"] = df["begin_date"].map(parse_noaa_date)
+    df["end_date"] = df["end_date"].map(parse_noaa_date)
+    df["cpi_adjusted_cost"] = df["cpi_adjusted_cost"].map(clean_money)
+    df["unadjusted_cost"] = df["unadjusted_cost"].map(clean_money)
+    df["deaths"] = pd.to_numeric(df["deaths"], errors="coerce").astype("Int64")
+
+    df = df.dropna(subset=["name", "classification"]).copy()
+    return df.sort_values(["classification", "begin_date", "name"]).reset_index(drop=True)
+
+
+def split_by_classification(df: pd.DataFrame) -> dict[str, xr.Dataset]:
+    datasets = {}
+    for classification, group in df.groupby("classification", dropna=False):
+        label = "unknown" if pd.isna(classification) else str(classification)
+        group = group.reset_index(drop=True)
+        datasets[label] = xr.Dataset(
+            data_vars={
+                "name": ("event", group["name"].astype(str).to_numpy()),
+                "begin_date": ("event", group["begin_date"].to_numpy(dtype="datetime64[ns]")),
+                "end_date": ("event", group["end_date"].to_numpy(dtype="datetime64[ns]")),
+                "cpi_adjusted_cost": ("event", group["cpi_adjusted_cost"].to_numpy(dtype=float)),
+                "unadjusted_cost": ("event", group["unadjusted_cost"].to_numpy(dtype=float)),
+                "deaths": ("event", group["deaths"].astype("float").to_numpy()),
+            },
+            coords={"event": group.index.to_numpy()},
+            attrs={
+                "classification": label,
+                "event_count": len(group),
+                "cost_units": "millions of dollars",
+                "source": "NOAA billion-dollar weather and climate disaster events, US 1980-2024 Q4",
+            },
+        )
+        datasets[label]["cpi_adjusted_cost"].attrs["units"] = "millions of dollars"
+        datasets[label]["unadjusted_cost"].attrs["units"] = "millions of dollars"
+        datasets[label]["deaths"].attrs["units"] = "people"
+    return datasets
+
+
+def safe_filename(value: str) -> str:
+    value = re.sub(r"[^A-Za-z0-9._-]+", "_", value.strip())
+    return value.strip("_").lower() or "unknown"
+
+
+def save_datasets(datasets: dict[str, xr.Dataset], output_dir: str | Path) -> None:
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    for classification, dataset in datasets.items():
+        dataset.to_netcdf(output_dir / f"{safe_filename(classification)}.nc")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Split the NOAA US billion-dollar disaster CSV into one xarray dataset per classification."
+    )
+    parser.add_argument(
+        "input_file",
+        nargs="?",
+        default=DEFAULT_INPUT_FILE,
+        help="Path to events-US-1980-2024-Q4.csv.",
+    )
+    parser.add_argument(
+        "-o",
+        "--output-dir",
+        default="disaster_xarray_by_classification",
+        help="Directory where per-classification NetCDF files are written.",
+    )
+    args = parser.parse_args()
+
+    df = read_disaster_table(args.input_file)
+    datasets = split_by_classification(df)
+    save_datasets(datasets, args.output_dir)
+
+    print(f"Read {len(df)} rows.")
+    print(f"Wrote {len(datasets)} xarray dataset file(s) to {args.output_dir}:")
+    for classification, dataset in datasets.items():
+        print(f"  - {classification}: {dataset.sizes['event']} event(s)")
+
+
+if __name__ == "__main__":
+    main()
